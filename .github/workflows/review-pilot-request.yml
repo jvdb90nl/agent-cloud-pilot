@@ -1,0 +1,291 @@
+name: One guided review identity probe
+"on":
+  workflow_dispatch:
+    inputs:
+      review_key:
+        description: Reserved review key from the independently checked handoff
+        required: true
+        type: string
+      contract_sha256:
+        description: Independently checked task contract hash
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: guided-review-identity-probe
+  cancel-in-progress: false
+jobs:
+  request:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    environment: review-pilot-once
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Validate one owner-bound run and request one review
+        shell: bash --noprofile --norc -e -o pipefail {0}
+        env:
+          PILOT_TOKEN: ${{ github.token }}
+          PILOT_PERMIT_JSON: ${{ vars.PILOT_PERMIT_JSON }}
+          PILOT_PERMIT_SHA256: ${{ vars.PILOT_PERMIT_SHA256 }}
+          PILOT_REVIEW_KEY: ${{ inputs.review_key }}
+          PILOT_CONTRACT_SHA256: ${{ inputs.contract_sha256 }}
+          PILOT_ENVIRONMENT: review-pilot-once
+        run: |
+          python3 -I -B - <<'PY_SENDER'
+          """Trusted inline sender candidate. Never imports or executes repository code.
+
+          No invocation on import. main() requires an independently approved environment
+          permit, exact run binding, one local send claim and bounded HTTPS transport.
+          """
+          import hashlib
+          import json
+          import os
+          import re
+          import ssl
+          import time
+          import urllib.request
+          from datetime import datetime
+          from pathlib import Path
+
+          REPO = 'jvdb90nl/agent-cloud-pilot'
+          REPO_ID = 1484460446
+          OWNER_ID = 344798143
+          WORKFLOW = '.github/workflows/review-pilot-request.yml'
+          ENVIRONMENT = 'review-pilot-once'
+          BODY = '@codex review'
+          LIMIT = 2_000_000
+
+
+          class Stop(Exception):
+              pass
+
+
+          def need(condition, code):
+              if not condition:
+                  raise Stop(code)
+
+
+          def strict(raw):
+              def pairs(items):
+                  out = {}
+                  for key, value in items:
+                      need(key not in out, 'DUPLICATE_JSON_KEY')
+                      out[key] = value
+                  return out
+              def nonfinite(_):
+                  raise Stop('NONFINITE_JSON')
+              need(type(raw) in (str, bytes) and len(raw) <= LIMIT, 'JSON_LIMIT')
+              return json.loads(raw, object_pairs_hook=pairs, parse_constant=nonfinite)
+
+
+          def encode(value):
+              return (json.dumps(value, sort_keys=True, ensure_ascii=True,
+                                 separators=(',', ':'), allow_nan=False) + '\n').encode()
+
+
+          def digest(value):
+              return hashlib.sha256(encode(value)).hexdigest()
+
+
+          def hexhash(value, length=64):
+              return type(value) is str and re.fullmatch('[0-9a-f]{%d}' % length, value) is not None
+
+
+          def validate(p, e, now):
+              fields = {'schema', 'kind', 'owner_approved', 'cost_confirmed', 'protection_confirmed',
+                        'repository', 'repository_id', 'pr_number', 'base_sha', 'head_sha',
+                        'job_id', 'contract_sha256', 'handoff_sha256', 'evidence_sha256',
+                        'collection_receipt_sha256', 'review_key', 'workflow_sha',
+                        'workflow_file_sha256', 'run_id', 'run_attempt', 'actor_id',
+                        'claim_sha256', 'expires_at_epoch', 'sender_id', 'candidate_actor'}
+              need(type(p) is dict and set(p) == fields, 'PERMIT_SCHEMA')
+              need(type(p['schema']) is int and p['schema'] == 1 and
+                   p['kind'] == 'SINGLE_RUN_COMPATIBILITY_PROBE', 'PERMIT_KIND')
+              need(all(p[x] is True for x in ('owner_approved', 'cost_confirmed', 'protection_confirmed')),
+                   'OWNER_COST_OR_PROTECTION_NOT_APPROVED')
+              need(p['repository'] == REPO and type(p['repository_id']) is int and
+                   p['repository_id'] == REPO_ID, 'PILOT_ONLY')
+              need(type(p['pr_number']) is int and p['pr_number'] > 0 and p['pr_number'] != 5, 'NEW_PR_REQUIRED')
+              for field in ('base_sha', 'head_sha', 'workflow_sha'):
+                  need(hexhash(p[field], 40), 'FULL_COMMIT_REQUIRED')
+              for field in ('contract_sha256', 'handoff_sha256', 'evidence_sha256', 'collection_receipt_sha256',
+                            'review_key', 'workflow_file_sha256', 'claim_sha256'):
+                  need(hexhash(p[field]), 'ANCHOR_REQUIRED')
+              key = digest({k:p[k] for k in ('repository_id', 'pr_number', 'head_sha', 'contract_sha256')})
+              need(p['review_key'] == key, 'REVIEW_KEY')
+              need(type(p['job_id']) is str and re.fullmatch('[A-Za-z0-9_-]{1,100}', p['job_id']), 'JOB_ID')
+              need(type(p['candidate_actor']) is str and re.fullmatch('[A-Za-z0-9_\\[\\]-]{1,80}',p['candidate_actor']), 'CANDIDATE_ACTOR')
+              need(type(p['sender_id']) is int and p['sender_id'] > 0, 'SENDER_ID')
+              need(type(p['actor_id']) is int and p['actor_id'] == OWNER_ID, 'OWNER_ACTOR')
+              need(type(p['run_id']) is str and re.fullmatch('[1-9][0-9]{0,19}',p['run_id']), 'RUN_ID')
+              need(type(p['run_attempt']) is int and p['run_attempt'] == 1, 'NO_RERUN')
+              need(type(p['expires_at_epoch']) is int and now < p['expires_at_epoch'] <= now+900, 'PERMIT_TIME')
+              expected = {'GITHUB_ACTIONS':'true', 'GITHUB_EVENT_NAME':'workflow_dispatch',
+                          'GITHUB_REPOSITORY':REPO, 'GITHUB_REPOSITORY_ID':str(REPO_ID),
+                          'GITHUB_REF':'refs/heads/main', 'GITHUB_REF_PROTECTED':'true',
+                          'GITHUB_WORKFLOW_REF':REPO+'/'+WORKFLOW+'@refs/heads/main',
+                          'GITHUB_WORKFLOW_SHA':p['workflow_sha'], 'GITHUB_SHA':p['base_sha'],
+                          'GITHUB_RUN_ID':p['run_id'], 'GITHUB_RUN_ATTEMPT':'1',
+                          'GITHUB_ACTOR_ID':str(OWNER_ID), 'GITHUB_TRIGGERING_ACTOR':'jvdb90nl',
+                          'GITHUB_API_URL':'https://api.github.com', 'PILOT_ENVIRONMENT':ENVIRONMENT,
+                          'PILOT_REVIEW_KEY':key, 'PILOT_CONTRACT_SHA256':p['contract_sha256']}
+              need(all(e.get(k) == v for k,v in expected.items()), 'EFFECTIVE_RUN_BINDING')
+              need(p['workflow_sha'] == p['base_sha'], 'WORKFLOW_BASE_CHANGED')
+              need(e.get('PILOT_PERMIT_SHA256') == digest(p), 'PERMIT_HASH')
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  raise Stop('REDIRECT_DENIED')
+
+
+          class HTTPS:
+              def __init__(self, token):
+                  need(type(token) is str and bool(token), 'TOKEN_MISSING')
+                  self.token = token
+                  self.posts = 0
+                  self.calls = 0
+                  self.end = time.monotonic()+120
+                  self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                    urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+              def request(self, method, suffix, payload=None):
+                  need(method in ('GET','POST'), 'METHOD')
+                  get_paths = ('',r'pulls/[1-9][0-9]*',
+                               r'pulls/[1-9][0-9]*/files\?per_page=100&page=(?:[1-9]|10)',
+                               r'issues/[1-9][0-9]*/comments\?per_page=100&page=(?:[1-9]|10)')
+                  if method == 'GET':
+                      need(payload is None and any(re.fullmatch(x,suffix) for x in get_paths), 'GET_PATH')
+                  else:
+                      need(re.fullmatch(r'issues/[1-9][0-9]*/comments',suffix) is not None and
+                           payload == {'body':BODY} and self.posts == 0, 'POST_ONCE_ONLY')
+                  self.calls += 1
+                  remaining = self.end-time.monotonic()
+                  need(self.calls <= 30 and remaining > 0, 'HTTP_BUDGET')
+                  req = urllib.request.Request('https://api.github.com/repos/'+REPO+('/'+suffix if suffix else ''),
+                       data=encode(payload) if payload is not None else None, method=method,
+                       headers={'Authorization':'Bearer '+self.token,'Accept':'application/vnd.github+json',
+                                'Content-Type':'application/json','X-GitHub-Api-Version':'2022-11-28'})
+                  if method == 'POST':
+                      self.posts += 1  # Consumed before dispatch, including ambiguous errors.
+                  with self.opener.open(req, timeout=min(10,remaining)) as response:
+                      need(response.status == (201 if method == 'POST' else 200), 'HTTP_STATUS')
+                      need(response.geturl() == req.full_url, 'DESTINATION_CHANGED')
+                      raw = response.read(LIMIT+1)
+                      need(len(raw) <= LIMIT, 'HTTP_RESPONSE_LIMIT')
+                      return strict(raw)
+
+
+          def pages(client, suffix):
+              rows = []
+              for page in range(1,11):
+                  part = client.request('GET',suffix+'?per_page=100&page='+str(page))
+                  need(type(part) is list and len(part) <= 100, 'PAGE_SCHEMA')
+                  rows.extend(part)
+                  if len(part) < 100:
+                      return rows
+              raise Stop('PAGINATION_INCOMPLETE')
+
+
+          def check_pr(p, pr):
+              need(type(pr) is dict and pr['number'] == p['pr_number'] and pr['state'] == 'open'
+                   and pr['draft'] is True and pr['user']['login'] == p['candidate_actor'], 'PR_STATE_OR_ACTOR')
+              for side in ('base','head'):
+                  need(pr[side]['repo']['id'] == REPO_ID and pr[side]['repo']['full_name'] == REPO
+                       and pr[side]['sha'] == p[side+'_sha'], 'PR_BINDING')
+              need(pr['base']['ref'] == 'main', 'BASE_REF')
+              body = pr.get('body')
+              need(type(body) is str and len(body.encode()) <= 65536, 'BODY_LIMIT')
+              need(re.findall(r'(?m)^Job-ID:([^\r\n]*)\r?$',body) == [' '+p['job_id']] and
+                   re.findall(r'(?m)^Contract-SHA256:([^\r\n]*)\r?$',body) == [' '+p['contract_sha256']], 'CONTRACT_MARKERS')
+
+
+          def perform(p, e, client, claim, emit, now, clock=None):
+              validate(p,e,now)
+              repo = client.request('GET','')
+              need(repo['id'] == REPO_ID and repo['full_name'] == REPO and repo['private'] is False, 'REPOSITORY')
+              number = str(p['pr_number'])
+              pr = client.request('GET','pulls/'+number)
+              check_pr(p,pr)
+              files = pages(client,'pulls/'+number+'/files')
+              need(pr['changed_files'] == 1 and len(files) == 1 and
+                   files[0]['filename'] == 'slugify/__init__.py' and files[0]['status'] == 'modified' and
+                   'previous_filename' not in files[0], 'SCOPE_CHANGED')
+              comments = pages(client,'issues/'+number+'/comments')
+              ids = set()
+              for comment in comments:
+                  need(type(comment.get('id')) is int and comment['id'] > 0 and comment['id'] not in ids, 'COMMENT_ID')
+                  ids.add(comment['id'])
+                  body = comment.get('body')
+                  need(type(body) is str and len(body.encode()) <= 65536, 'COMMENT_BODY')
+                  need('@codex' not in body.lower(), 'PRIOR_REVIEW_OR_MENTION')
+              check_pr(p,client.request('GET','pulls/'+number))
+              validate(p,e,int(clock()) if clock else now)
+              baseline_hashes = {str(c['id']):hashlib.sha256(c['body'].encode()).hexdigest() for c in comments}
+              baseline = digest(baseline_hashes)
+              claim({'permit_sha256':digest(p),'review_key':p['review_key'],'baseline_sha256':baseline})
+              emit({'state':'DISPATCH_MAY_BEGIN','review_key':p['review_key'],'run_id':p['run_id'],
+                    'head_sha':p['head_sha'],'baseline_sha256':baseline,'baseline_body_hashes':baseline_hashes,
+                    'retry_allowed':False})
+              comment = client.request('POST','issues/'+number+'/comments',{'body':BODY})
+              need(type(comment.get('id')) is int and comment['id'] > 0 and comment['id'] not in ids, 'ACK_ID')
+              user = comment.get('user')
+              need(type(user) is dict and type(user.get('id')) is int and user['id'] == p['sender_id'] and
+                   user.get('login') == 'github-actions[bot]' and user.get('type') == 'Bot', 'ACK_IDENTITY')
+              need(comment.get('body') == BODY and comment.get('issue_url') ==
+                   'https://api.github.com/repos/'+REPO+'/issues/'+number, 'ACK_BINDING')
+              created = comment.get('created_at')
+              need(type(created) is str and len(created) <= 40 and
+                   datetime.fromisoformat(created.replace('Z','+00:00')).tzinfo is not None, 'ACK_TIME')
+              emit({'state':'REQUESTED','comment_id':comment['id'],'head_sha':p['head_sha'],
+                    'created_at':created,'run_id':p['run_id'],'provider_state':'UNKNOWN',
+                    'acceptance_status':'NOT_ASSESSED'})
+              check_pr(p,client.request('GET','pulls/'+number))
+              emit({'state':'POSTFLIGHT_BOUND','comment_id':comment['id'],'head_sha':p['head_sha']})
+
+
+          def durable_claim(parent, value):
+              # Created exclusively; partial files/directories are never removed or retried.
+              path = Path(parent)/'review-send-attempt'
+              path.mkdir(mode=0o700)
+              parent_fd = os.open(parent, os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+              try:
+                  os.fsync(parent_fd)
+              finally:
+                  os.close(parent_fd)
+              fd = os.open(path/'attempt.json', os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+              with os.fdopen(fd,'wb') as stream:
+                  stream.write(encode(value));stream.flush();os.fsync(stream.fileno())
+              fd = os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+              try:
+                  os.fsync(fd)
+              finally:
+                  os.close(fd)
+
+
+          def main():
+              # Safe fixed metadata only, never raw response bodies, env dumps or exceptions.
+              state = {'dispatched':False,'acknowledged':False}
+              def emit(value):
+                  if value['state'] == 'DISPATCH_MAY_BEGIN':state['dispatched'] = True
+                  if value['state'] == 'REQUESTED':state['acknowledged'] = True
+                  print(json.dumps(value,sort_keys=True),flush=True)
+              try:
+                  e = dict(os.environ)
+                  p = strict(e.get('PILOT_PERMIT_JSON',''))
+                  validate(p,e,int(time.time()))
+                  client = HTTPS(e.get('PILOT_TOKEN',''))
+                  perform(p,e,client,lambda value:durable_claim(e['RUNNER_TEMP'],value),emit,int(time.time()),clock=time.time)
+                  return 0
+              except Exception as error:
+                  reason = str(error) if isinstance(error,Stop) and re.fullmatch('[A-Z_]{1,80}',str(error)) else 'UNEXPECTED_FAILURE'
+                  emit({'state':'REQUESTED_POSTFLIGHT_UNCERTAIN' if state['acknowledged'] else
+                               'UNKNOWN_START' if state['dispatched'] else 'BLOCKED_BEFORE_POST',
+                        'reason':reason,'retry_allowed':False})
+                  return 1
+
+
+          if __name__ == '__main__':
+              raise SystemExit(main())
+          PY_SENDER
