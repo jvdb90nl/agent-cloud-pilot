@@ -1,0 +1,23 @@
+name: pilot-tests
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: pilot-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  original-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Record tested head
+        run: git rev-parse HEAD
+      - name: Original acceptance tests
+        run: python3 -m unittest discover -s tests -p test_slugify.py -v
