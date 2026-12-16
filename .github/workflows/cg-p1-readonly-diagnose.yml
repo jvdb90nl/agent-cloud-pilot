@@ -1,0 +1,56 @@
+name: P1 read-only diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cg-p1-readonly-diagnostic
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'jvdb90nl/agent-cloud-pilot' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && github.actor == 'jvdb90nl'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate P1 without changing repository state
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, subprocess, re
+          from pathlib import Path
+          jid = 'cg-proef-p1p2-20261216-01'
+          expected_hash = 'f494f3deb54029dccb2bc81ab6e38ad2d485302db1178dd87f9c9002516a78b9'
+          code = 'claude/proef-p1p2-20261216-01'
+          status = 'claude/cg-status/' + jid
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True, timeout=30).strip()
+          def need(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+          print('RUNNER_STARTED', flush=True)
+          need(git('remote', 'get-url', 'origin') == 'https://github.com/jvdb90nl/agent-cloud-pilot', 'UNEXPECTED_ORIGIN')
+          b = json.loads(Path('.chefguard/jobs/' + jid + '.json').read_text())
+          need(b['job_id'] == jid and b['opdracht_sha256'] == expected_hash and b['code_branch'] == code and b['status_branch'] == status and b['max_herstel'] == 0, 'BINDING_MISMATCH')
+          need(b['base_sha'] == '34b60cf8e931ed4d9f89b685bb0e5da326b8a3c1', 'BASE_MISMATCH')
+          def tip(ref):
+              lines = git('ls-remote', '--heads', 'origin', 'refs/heads/' + ref).splitlines()
+              need(len(lines) == 1, 'MISSING_OR_AMBIGUOUS_REF')
+              sha, name = lines[0].split()
+              need(re.fullmatch('[0-9a-f]{40}', sha) and name == 'refs/heads/' + ref, 'REF_MISMATCH')
+              return sha
+          c, s = tip(code), tip(status)
+          git('fetch', '--no-tags', 'origin', 'refs/heads/' + code, 'refs/heads/' + status)
+          need(git('ls-tree', '-r', '--name-only', s) == 'status.json', 'STATUS_TREE_MISMATCH')
+          need(git('rev-list', '--count', s) == '1', 'STATUS_HISTORY_MISMATCH')
+          d = json.loads(git('show', s + ':status.json'))
+          need(d.get('schema') == 'chefguard-statusbaken/2' and d.get('job_id') == jid and d.get('opdracht_sha256') == expected_hash and d.get('base_sha') == b['base_sha'] and d.get('code_branch') == code, 'STATUS_BINDING_MISMATCH')
+          need(d.get('toestand_gemeld') == 'KLAAR' and d.get('code_head_lokaal') == c and d.get('code_head_remote_volgens_hook') == c and d.get('ongepubliceerde_lokale_commits') is False and d.get('herstel_ronde') == 0 and d.get('pr') == '12', 'STATUS_FACT_MISMATCH')
+          need(subprocess.run(['git','merge-base','--is-ancestor',b['base_sha'],c],timeout=30).returncode == 0, 'BASE_NOT_ANCESTOR')
+          need(subprocess.run(['git','merge-base','--is-ancestor',s,c],timeout=30).returncode == 1, 'STATUS_NOT_SEPARATE')
+          need(tip(code) == c and tip(status) == s, 'REF_MOVED')
+          print('P1_READONLY_DIAGNOSTIC_OK code=' + c + ' status=' + s)
+          PY
