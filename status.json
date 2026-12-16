@@ -1,0 +1,16 @@
+{
+  "schema": "chefguard-statusbaken/2",
+  "job_id": "cg-proef-p1p2-20261216-01",
+  "toestand_gemeld": "KLAAR",
+  "reden": "fictieve proef: KLAAR",
+  "hook_event": "Stop",
+  "code_branch": "claude/proef-p1p2-20261216-01",
+  "base_sha": "34b60cf8e931ed4d9f89b685bb0e5da326b8a3c1",
+  "opdracht_sha256": "f494f3deb54029dccb2bc81ab6e38ad2d485302db1178dd87f9c9002516a78b9",
+  "code_head_lokaal": "8a0e1a7765b862a1e444fb8130bb113ab81ad007",
+  "code_head_remote_volgens_hook": "8a0e1a7765b862a1e444fb8130bb113ab81ad007",
+  "ongepubliceerde_lokale_commits": false,
+  "herstel_ronde": 0,
+  "pr": "12",
+  "tijd_utc": "2026-12-16T13:58:21Z"
+}
