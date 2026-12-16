@@ -1,0 +1,31 @@
+# ChefGuard statusverzamelaar v2 (VOORSTEL, niet geïnstalleerd).
+# Alleen 'schedule': die draait altijd vanaf de standaardbranch. Geen workflow_dispatch (een handmatige start
+# kan een andere branch kiezen en daarmee een andere workflowversie draaien). Opnieuw draaien van een
+# geplande run gebruikt dezelfde main-commit.
+name: cg-statusverzamelaar
+on:
+  schedule:
+    - cron: "17 */2 * * *"   # elke 2 uur: max. 372 runs/maand
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: cg-statusverzamelaar
+  cancel-in-progress: false
+jobs:
+  verzamel:
+    if: github.repository == 'jvdb90nl/agent-cloud-pilot' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3        # bovengrens per run; met 372 runs ≤ 1116 gefactureerde minuten/maand
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0       # registratietijd van bindingen uit main-historie
+          persist-credentials: false
+      - name: Vastgelegde bindingen en bakens toetsen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CG_STIL_UREN: "3"
+        run: |
+          if [ "$(date -u +%Y%m%d)" -gt 20261223 ]; then echo "Pilot window closed"; exit 0; fi
+          python3 .github/cg/statusverzamelaar.py
